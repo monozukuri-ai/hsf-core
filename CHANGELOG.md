@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2 (contract 38)
+
+Records
+
+- The colour-lock selector 25/26 allowance of Rendering Options (`R`) now also
+  covers 19.00. An eDrawings assembly at 19.00 sets selector 25 on every lock
+  record; as at 18.00, 19.10 and 20.90 the selector carries no channel operand,
+  and the record ends after the eighteen channel pairs of the other selectors.
+  Such a stream stopped at its first lock record with
+  `hsf.rendering_color_lock_mask`, before any geometry.
+
 ## 0.1.1 (contract 38)
 
 Records

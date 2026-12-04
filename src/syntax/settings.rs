@@ -311,9 +311,10 @@ impl Parser<'_> {
             if locks & locked & 4 != 0 {
                 let cm = uint_field(d, c, &mut fields, "color_lock_mask", 4)?;
                 let cv = uint_field(d, c, &mut fields, "color_lock_value", 4)?;
-                // 18.00, 19.10 and 20.90 files also set selector bits 25/26.
-                // They carry no extra channel operands; retain them raw.
-                let known = if matches!(version, (18, 0) | (19, 10) | (20, 90)) {
+                // 18.00, 19.10 and 20.90 files also set selector bits 25/26,
+                // and an eDrawings assembly at 19.00 sets bit 25. They carry
+                // no extra channel operands; retain them raw.
+                let known = if matches!(version, (18, 0) | (19, 0) | (19, 10) | (20, 90)) {
                     0x077f7f7f
                 } else {
                     0x017f7f7f
