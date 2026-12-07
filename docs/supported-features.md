@@ -1,6 +1,6 @@
 # Supported features and limitations
 
-Syntax profiles are selected for HSF **7.00, 8.05, 14.50, 16.10, 17.85, 18.00, 19.00, 19.10, 20.90, 21.00 and 21.15**. Availability within
+Syntax profiles are selected for HSF **7.00, 8.05, 10.02, 12.00, 12.15, 13.05, 14.50, 16.10, 17.85, 18.00, 19.00, 19.10, 20.90, 21.00 and 21.15**. Availability within
 a profile depends on record flags and operands. Unknown framing stops at the
 original opcode without searching for later markers. Use `capabilities()` for
 the current numeric opcode list and [Getting started](getting-started.md) for
@@ -48,7 +48,23 @@ HSF 21.00 and 21.15 (the Creo 10 and Creo 11 eDrawings publishers) are framed
 as 20.90; 17.85 and 18.00 (SOLIDWORKS 2011 and 2012) and 19.00 (the CATIA V5
 eDrawings publisher) follow the version-gated rules between 14.50 and 19.10.
 HSF 7.00 (early eDrawings writers) follows the rules below 8.05, and 16.10
-those between 14.50 and 17.85.
+those between 14.50 and 17.85. HSF 10.02, 12.00 and 13.05 (older eDrawings
+writers) and 12.15 (W3D streams) follow the rules between 8.05 and 14.50.
+
+A W3D stream, the 3D section of a DWF or DWFx package, ends its version line
+with NUL instead of LF and continues with File Info and the `;W3D V…` comment.
+That prologue is the only header without LF that is accepted. W3D streams use
+Geometry Attributes (`:`): the records up to the next zero byte set attributes
+of the geometry before it, and that zero byte closes the scope instead of
+ending the file. The scene leaves such attributes in the syntax records and
+reports a scope on modeled geometry (`hsf.geometry_attributes`). Distant Light
+(`d`), NURBS Curve (`N`) and the W3D image definition (opcode 0xe0: a name and
+the size of an image kept outside the stream) are framed; the scene models
+none of them.
+
+Rendering Options frame their LOD options (first-word bit 0x4000000) as `lod_…`
+operands: every option of the reference layout up to HSF 15.55, and the
+fallback option alone at later versions. NURBS options still stop the parse.
 
 Multiple alternating compressed/uncompressed blocks are supported. Internal
 compression uses zlib; nested compression is unsupported. Stop Compression must
@@ -59,7 +75,7 @@ Pause preserves segment/tag state and does not substitute for termination.
 
 | Feature | Supported result | Boundary |
 | --- | --- | --- |
-| Shell | Uncompressed f32 points, or trivially quantized points (2–31 bits within a stored box); CS_TRIVIAL 8/16/32-bit face values, including signed strips/fans; connectivity compression (scheme 5, stream layout 2: C/L/E/R/S opcodes, dummy vertices, quantized points and normals within a stored box) | Other point compression, merge opcodes (M, M2), patched vertices, toolkit-supplied boxes, collections and bounding-only Shells are unsupported |
+| Shell | Uncompressed f32 points, or trivially quantized points (2–31 bits within a stored box); CS_TRIVIAL 8/16/32-bit face values, including signed strips/fans; connectivity compression (scheme 5, stream layout 2: C/L/E/R/S opcodes, dummy and patched vertices, points quantized within a stored box or stored uncompressed after the stream, quantized normals) | Other point compression, merge opcodes (M, M2), toolkit-supplied boxes, collections and bounding-only Shells are unsupported |
 | Shell triangulation | Triangles, convex planar quads, strips and fans, with source-face indices | Holes, larger polygons and non-convex/non-planar/degenerate quads retain arrays but withhold all triangles for that mesh |
 | Rectangular Mesh | Uncompressed or trivially quantized row-major points (flags 0/1/8), rows and columns at least 2; two triangles per cell | Other storage profiles and unknown attributes stop framing |
 | Null Shell | Placeholder identity plus a unique uncompressed LOD 0 refinement of an already tagged LOD 0 Null Shell | Duplicate updates revoke the binding; other targets and general LOD selection remain unsupported |
@@ -112,7 +128,7 @@ unsupported. Unknown optional attributes still stop at the enclosing opcode.
 | --- | --- |
 | Segments and references | Bounded literal paths, optionally rebased through a configured mount path, previously known tags, includes/references (Include Library targets render only through includes), reopen attributes, Repeat Object copies and in-place Null Shell instances |
 | Transforms and handedness | Stored modelling matrices and inherited handedness, with local geometry preserved |
-| Display attributes | Selected RGB/visibility masks, size/weight units, basic numeric patterns/symbols, text alignment and texture matrices |
+| Display attributes | Selected RGB/visibility masks, size/weight units, basic numeric patterns/symbols, text alignment and texture matrices; with `SceneOptions::material_colors`, the diffuse and transmission colors of Color records and color locks |
 | Style Segment | Bounded unconditional display inheritance; conditions, conflicts, cycles and unknown effects remain unsupported |
 | Custom line styles and glyphs | Selected stored programs and unique file-root bindings; no generated dash/glyph geometry |
 | Views and cameras | Ordered metadata; no active-camera selection or projection; 8.05 near-limit framing is unsupported |

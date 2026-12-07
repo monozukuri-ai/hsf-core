@@ -70,6 +70,15 @@ pub struct SceneOptions {
     /// Which part of the stored tree is placed. Nodes, definitions and
     /// inventories always cover the whole file; only instances are limited.
     pub traversal: Traversal,
+    /// Evaluate the colors of Color records (`"`) and color locks: a diffuse
+    /// or transmission channel stored as RGB bytes sets the color or its
+    /// transparency for the record's geometry, and a Rendering Options color
+    /// lock makes the value in effect at its segment override the segments
+    /// below, up to one that locks the color again. Verified on W3D streams
+    /// (the 3D section of DWF packages), which keep their materials this way.
+    /// Off (default): only Color RGB records (`~`) set colors, a Color record
+    /// with a diffuse channel clears them, and locks stay unevaluated.
+    pub material_colors: bool,
 }
 impl Default for SceneOptions {
     fn default() -> Self {
@@ -90,6 +99,7 @@ impl Default for SceneOptions {
             mount_path: None,
             placement: PlacementPolicy::Verified,
             traversal: Traversal::All,
+            material_colors: false,
         }
     }
 }
@@ -287,6 +297,10 @@ impl Instance {
     /// The inherited face visibility (visibility slot 0).
     pub fn face_visible(&self) -> Option<&Attribute<bool>> {
         self.display.visibility.get(0)
+    }
+    /// The inherited face transmission (transmission slot 0): black is opaque.
+    pub fn face_transmission(&self) -> Option<&Attribute<[u8; 3]>> {
+        self.display.transmissions.get(0)
     }
 }
 #[derive(Clone, Debug, Serialize)]
@@ -501,6 +515,8 @@ pub fn scene(
         pending_glyphs: vec![],
         stack: vec![0],
         last: None,
+        geometry_scope: None,
+        unmodeled: 0,
         triangles: 0,
         primitive_parts: 0,
         import_node: 0,
@@ -627,6 +643,11 @@ struct Builder<'a> {
     pending_glyphs: Vec<glyph::PendingGlyph>,
     stack: Vec<usize>,
     last: Option<Object>,
+    /// Open Geometry Attributes scope (`:`): whether its geometry is modeled
+    /// and whether the scope has been reported.
+    geometry_scope: Option<(bool, bool)>,
+    /// Record kinds already reported as not modeled (one diagnostic per kind).
+    unmodeled: u8,
     triangles: u64,
     primitive_parts: u64,
     import_node: usize,
@@ -868,9 +889,147 @@ impl Builder<'_> {
             && parent.domain_id == root.id
             && parent.offset.checked_add(parent.length) == Some(end.source.offset)
     }
+    /// Records between Geometry Attributes (`:`) and its closing zero byte set
+    /// attributes of the geometry before them, never of the segment. Geometry
+    /// carries no attributes of its own in this scene, so they are left in
+    /// the syntax records; a scope on modeled geometry is reported once.
+    fn geometry_attribute(&mut self, r: &Record, n: usize) -> Result<(), HsfError> {
+        if r.opcode == 0 {
+            self.geometry_scope = None;
+            return Ok(());
+        }
+        if !matches!(
+            r.opcode,
+            b'"' | b'~'
+                | 8
+                | 9
+                | b'V'
+                | b'='
+                | b'+'
+                | 0x0e
+                | b'-'
+                | b'@'
+                | 0x0d
+                | b'P'
+                | b'R'
+                | b'H'
+                | b'F'
+                | b'*'
+                | b'U'
+                | 0x16
+                | b'v'
+                | b'n'
+                | b'm'
+                | b'!'
+                | b'0'
+        ) {
+            return Err(fail(
+                r,
+                "hsf.geometry_attributes_record",
+                Status::Unsupported,
+                "Record inside a Geometry Attributes scope is not an attribute",
+            ));
+        }
+        if let Some((true, reported @ false)) = &mut self.geometry_scope {
+            *reported = true;
+            self.budget.charge_output(2048)?;
+            self.issue(r, "hsf.geometry_attributes",
+                "Attributes of one geometry are retained in the syntax records; they are not applied and placements are withheld")?;
+            self.data.rendering_options.push(RenderingOptions {
+                line_style_binding: None,
+                glyph_binding: None,
+                settings: None,
+                node_id: self.data.nodes[n].id.clone(),
+                source_record_id: r.id.clone(),
+                source: r.source.clone(),
+                kind: "geometry_attributes".into(),
+                interpretation_status: Status::Unsupported,
+            });
+        }
+        Ok(())
+    }
+    /// Color locks of a Rendering Options record: the slots whose diffuse
+    /// and transmission channels the record locks.
+    fn color_locks(&self, r: &Record) -> (u32, u32) {
+        let Some(layout) = r.rendering() else {
+            return (0, 0);
+        };
+        let uint = |name: &str| {
+            layout
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .and_then(|f| self.doc.source_bytes(&f.source))
+                .map(|b| {
+                    b.iter()
+                        .enumerate()
+                        .fold(0u32, |v, (i, x)| v | (u32::from(*x) << (8 * i)))
+                })
+        };
+        if uint("lock_mask").unwrap_or(0) & uint("lock_value").unwrap_or(0) & 4 == 0 {
+            return (0, 0);
+        }
+        let on = uint("color_lock_mask").unwrap_or(0) & uint("color_lock_value").unwrap_or(0);
+        let (mut colors, mut transmissions) = (0, 0);
+        // Channel words are present from HSF 11.10; without them every
+        // channel of the geometry is locked.
+        for (bits, name) in [
+            (0x1001, "face"),
+            (0x2000, "back"),
+            (2, "edge"),
+            (4, "line"),
+            (16, "text"),
+            (8, "marker"),
+            (0x4000, "vertex"),
+            (32, "window"),
+        ] {
+            if on & bits == 0 {
+                continue;
+            }
+            let channels = match (
+                uint(&format!("{name}_lock_mask")),
+                uint(&format!("{name}_lock_value")),
+            ) {
+                (Some(mask), Some(value)) => mask & value,
+                _ => u32::MAX,
+            };
+            if channels & 1 != 0 {
+                colors |= on & bits;
+            }
+            if channels & 8 != 0 {
+                transmissions |= on & bits;
+            }
+        }
+        (colors, transmissions)
+    }
     fn record(&mut self, r: &Record) -> Result<(), HsfError> {
         let n = *self.stack.last().expect("root");
+        if self.geometry_scope.is_some() {
+            return self.geometry_attribute(r, n);
+        }
         match r.opcode {
+            b':' => {
+                let modeled = matches!(
+                    self.last,
+                    Some(Object::Mesh(..) | Object::Primitive(..) | Object::NullShell(_))
+                );
+                self.geometry_scope = Some((modeled, false));
+            }
+            // Lights and W3D image definitions are not modeled; a following tag
+            // must not attach to the object before them.
+            b'd' | 0xe0 => self.last = None,
+            b'N' => {
+                self.last = None;
+                if self.unmodeled & 1 == 0 {
+                    self.unmodeled |= 1;
+                    self.issue(r, "hsf.nurbs_curve",
+                        "NURBS curves are retained in the syntax records; the scene does not model them (reported once)")?;
+                    self.diagnostics
+                        .last_mut()
+                        .expect("issued diagnostic")
+                        .severity = "warning".into();
+                }
+            }
             b'i' => self.image(r, n)?,
             b'[' => {
                 if self.terminal_inventory_allowed(r) {
@@ -1218,15 +1377,52 @@ impl Builder<'_> {
                 if r.opcode == b'"' {
                     self.texture_use(r, n)?;
                     let layout = r.rendering().expect("framed material");
-                    if layout.value & 1 != 0 {
-                        // An unevaluated diffuse assignment supersedes known
-                        // RGB values. Do not expose a stale local face color.
-                        let mask = (layout.mask & 0x017f7f7f) as u32;
-                        if mask != 0 {
-                            self.display_mut(n)?.colors.assign(mask, None);
+                    let mask = (layout.mask & 0x017f7f7f) as u32;
+                    // With `material_colors`, the diffuse and transmission
+                    // channels stored as RGB bytes are the color and its
+                    // transparency. A named color or a texture is not
+                    // evaluated: it supersedes known RGB values, so no stale
+                    // local value is exposed; without the option that holds
+                    // for every diffuse channel. Other channels change neither.
+                    for f in &layout.fields {
+                        let transmission = match &*f.name {
+                            "diffuse" => false,
+                            "transmission" if self.options.material_colors => true,
+                            _ => continue,
+                        };
+                        if mask == 0 {
+                            continue;
                         }
-                        self.data.nodes[n].face_color =
-                            self.data.nodes[n].display.colors.get(0).cloned();
+                        let bytes = self.doc.source_bytes(&f.source).expect("framed channel");
+                        let value = match (self.options.material_colors, &*f.encoding) {
+                            (true, "rgb8") => Some(bytes.try_into().expect("rgb")),
+                            // `diffuse color=(r=… g=… b=…)`, as eDrawings
+                            // wrote it at HSF 13.05, and the color stated
+                            // next to a texture name, as W3D streams write
+                            // textured faces.
+                            (true, _) if !transmission => texture::diffuse_color(bytes),
+                            _ => None,
+                        }
+                        .map(|value| Attribute {
+                            value,
+                            source: f.source.clone(),
+                        });
+                        let display = self.display_mut(n)?;
+                        if transmission {
+                            display.transmissions.assign(mask, value);
+                        } else {
+                            display.colors.assign(mask, value);
+                        }
+                    }
+                    self.data.nodes[n].face_color =
+                        self.data.nodes[n].display.colors.get(0).cloned();
+                }
+                if r.opcode == b'R' && self.options.material_colors {
+                    let (colors, transmissions) = self.color_locks(r);
+                    if colors | transmissions != 0 {
+                        let display = self.display_mut(n)?;
+                        display.color_locks |= colors & 0x017f7f7f;
+                        display.transmission_locks |= transmissions & 0x017f7f7f;
                     }
                 }
                 self.data.rendering_options.push(RenderingOptions {

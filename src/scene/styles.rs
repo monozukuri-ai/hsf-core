@@ -35,6 +35,7 @@ fn overlaps(a: &DisplayAttributes, b: &DisplayAttributes) -> bool {
         || (a.edge_pattern.is_some() && b.edge_pattern.is_some())
         || (a.marker_symbol.is_some() && b.marker_symbol.is_some())
         || a.colors.mask() & b.colors.mask() != 0
+        || a.transmissions.mask() & b.transmissions.mask() != 0
         || a.visibility.mask() & b.visibility.mask() != 0
         || (a.marker_size.is_some() && b.marker_size.is_some())
         || (a.line_weight.is_some() && b.line_weight.is_some())

@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.2.0 (contract 39)
+
+W3D streams, the 3D section of DWF and DWFx packages, are read: their header,
+their Shells and their colors. Four older eDrawings versions have syntax
+profiles.
+
+Profiles
+
+- `10.02`, `12.00`, `12.15` and `13.05` join the syntax profiles
+  (`SYNTAX_VERSIONS`). They follow the version-gated rules between 8.05 and
+  14.50: text options from 10.02, light options from 11.70, glyphs from 12.00,
+  circle flags from 12.15, the second visibility extension from 13.05.
+- A version line ended by NUL instead of LF is accepted when the W3D prologue
+  follows it: File Info, whose flag word holds no LF, and the `;W3D V…`
+  comment. `Header::byte_len` then counts the NUL, and the prologue records
+  are framed like any others. Every other header without LF stays
+  `hsf.invalid_header`.
+
+Records
+
+- TKE_Geometry_Attributes (`:`) is framed as `geometry_attributes`: the
+  records up to the next zero byte set attributes of the geometry before it.
+  That zero byte is framed as `close_geometry_attributes`, not as the
+  terminator. The scene leaves these attributes in the syntax records; a scope
+  on a Shell, Mesh or primitive is reported once with
+  `hsf.geometry_attributes`, and anything but an attribute record inside a
+  scope stops the scene with `hsf.geometry_attributes_record`.
+- TKE_Distant_Light (`d`: the direction, then one options byte from 11.70),
+  TKE_NURBS_Curve (`N`: options, degree, control points, then the weights,
+  knots and the start and end parameters its options select) and the W3D image
+  (opcode 0xe0: a name, the width and height and the bits per pixel of an image
+  stored outside the stream) are framed as `distant_light`, `nurbs_curve` and
+  `w3d_image`. The scene models none of them; NURBS curves are reported once
+  with the warning `hsf.nurbs_curve`.
+- A connectivity-compressed Shell without the compressed-points flag is
+  framed: its points follow the stream as f32 triples, as many as the stream's
+  header counts (`ShellLayout.vertices`; `ConnectivityLayout.points_scheme` is
+  0), and the stream's last section stores the normals alone. The flag and the
+  stream's point scheme must agree (`hsf.shell_connectivity_points`).
+- Patched vertices of connectivity streams are decoded: a vertex that the
+  opcodes introduce again takes the number of the vertex it repeats, so the two
+  share one stored point. Such Shells stopped with
+  `hsf.shell_connectivity_feature`, which is left to split-loop merges.
+- Rendering Options frame their LOD options (first-word bit 0x4000000): a mask
+  and a value word, then the fields they select, as `lod_…` operands. All
+  options of the reference layout are framed up to HSF 15.55; later versions
+  accept the fallback option alone, as eDrawings writes it at 19.10. Other
+  masks stop with `hsf.rendering_lod_mask`.
+- The image profile covers 13.05, which stores the format in the published
+  single byte like 7.00 and 16.10.
+
+Scene
+
+- `SceneOptions::material_colors` evaluates the colors of Color records (`"`)
+  and color locks. A diffuse or transmission channel stored as RGB bytes sets
+  the color or its transparency for the record's geometry, and so does a
+  diffuse channel written as `diffuse color=(r=… g=… b=…)` or as a color next
+  to one quoted texture name (`r=… g=… b=… "texture"`, `"texture" (r=… g=…
+  b=…)`), the way W3D streams write textured faces: the texture is not applied
+  and the stated color remains. A named color or a texture alone still sets no
+  value. A Rendering Options color lock makes the
+  value in effect at its segment override the segments below, up to a segment
+  that locks the color again. Off by default: only Color RGB records (`~`) set
+  colors, as before. W3D streams keep their materials this way.
+- `DisplayAttributes` gains `transmissions` (black is opaque, white fully
+  transparent), `color_locks` and `transmission_locks`, and
+  `Instance::face_transmission()` returns the inherited face transmission.
+
 ## 0.1.2 (contract 38)
 
 Records

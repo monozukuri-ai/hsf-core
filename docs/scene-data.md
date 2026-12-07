@@ -141,6 +141,26 @@ attributes. Sizes retain their magnitude and relative/object/screen/window/
 points/pixels units without conversion. Missing attributes remain absent.
 HSF 19.10, 20.90 and 21.15 Visibility bit 26 is framed but its meaning remains unsupported.
 
+Colors come from Color RGB records (`~`). A Color record (`"`) with a diffuse
+channel clears the color of its geometry, because its channels are not
+evaluated. `SceneOptions::material_colors` evaluates two of them: a diffuse
+channel stored as RGB bytes, or written as `diffuse color=(r=… g=… b=…)` or as
+a color next to one quoted texture name (`r=… g=… b=… "texture"`), sets the
+color (the texture itself is not applied), and a transmission channel stored as
+RGB bytes sets
+`DisplayAttributes.transmissions` (black is opaque, white fully transparent;
+`Instance::face_transmission()` returns slot 0). A named color or a texture
+alone still sets no value. With the option, a Rendering Options color lock makes
+the value in effect at its segment override the settings of the segments
+below, up to a segment that locks the same slot again; `color_locks` and
+`transmission_locks` list the locked slots (on `Node.display` those the
+segment sets, on an instance those in effect). W3D streams, the 3D section of
+DWF packages, keep their materials this way; the option is off by default.
+
+Records between Geometry Attributes (`:`) and its closing zero byte belong to
+the geometry before them. They are not applied: geometry carries no attributes
+of its own here, and the segment's attributes stay unchanged.
+
 Numeric line/edge patterns 0–9, caps/joins 0–2 and marker symbols 0–48 are decoded.
 A composite pattern replaces pattern/cap/join together. Unknown assignments
 replace stale local values and remain unsupported. Text anchor and justification

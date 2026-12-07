@@ -1,9 +1,10 @@
 //! Connectivity-compressed Shells (flag 0x40, compression scheme 5): an
 //! Edgebreaker-style stream holding the opcodes, an auxiliary table and the
-//! quantized points and normals. Only the profile observed in the Creo 11
-//! eDrawings publisher is decoded: stream layout 2, opcodes C/L/E/R/S, dummy
-//! vertices, and points quantized within a stored box. Merges (M, M2), patched
-//! vertices and boxes supplied by the toolkit stop with explicit diagnostics.
+//! quantized points and normals. Only the profiles observed in the Creo 11
+//! eDrawings publisher and in W3D streams are decoded: stream layout 2, opcodes
+//! C/L/E/R/S, dummy and patched vertices, and points either quantized within a
+//! stored box or stored uncompressed after the stream. Merges (M, M2) and boxes
+//! supplied by the toolkit stop with explicit diagnostics.
 use super::*;
 
 const GARBAGE: i32 = 0x8080_8080_u32 as i32;
@@ -58,7 +59,11 @@ impl Reader<'_> {
 
 struct Table {
     dummies: Vec<i32>,
-    bounds: [f32; 6],
+    /// Patched vertices: a vertex the opcodes introduce and the earlier vertex
+    /// it repeats, the latter numbered as in the result.
+    patches: Vec<(i32, i32)>,
+    /// None when the table stores no box (points are then not quantized).
+    bounds: Option<[f32; 6]>,
     bits: [u32; 3],
     normal_bits: [u32; 3],
 }
@@ -75,10 +80,11 @@ fn table(bytes: &[u8]) -> Result<Table, HsfError> {
     let merges = if flags & 2 != 0 { r.count()? } else { 0 };
     let dummies = if flags & 8 != 0 { r.count()? } else { 0 };
     let patches = if flags & 0x10 != 0 { r.count()? } else { 0 };
-    if merges > 0 || patches > 0 {
-        return Err(unsupported(
-            "Split-loop merges and patched vertices are not implemented",
-        ));
+    if merges > 0 {
+        return Err(unsupported("Split-loop merges are not implemented"));
+    }
+    if patches % 2 != 0 {
+        return Err(invalid("Patched vertices are not stored in pairs"));
     }
     for _ in 0..lengths {
         r.i32()?;
@@ -90,20 +96,27 @@ fn table(bytes: &[u8]) -> Result<Table, HsfError> {
         acc = acc.wrapping_add(r.i32()?);
         out.push(acc);
     }
-    if flags & 0x20 == 0 {
-        return Err(unsupported(
-            "Connectivity-compressed points without stored bounds are not implemented",
-        ));
+    // Pairs: the patched vertex (delta-coded, ascending) and its target.
+    let mut acc = 0i32;
+    let mut pairs = Vec::with_capacity(patches / 2);
+    for _ in 0..patches / 2 {
+        acc = acc.wrapping_add(r.i32()?);
+        pairs.push((acc, r.i32()?));
     }
-    let mut bounds = [0f32; 6];
-    for b in &mut bounds {
-        *b = f32::from_bits(r.i32()? as u32);
-    }
-    if bounds.iter().any(|b| !b.is_finite()) || (0..3).any(|i| bounds[i] > bounds[i + 3]) {
-        return Err(invalid(
-            "Connectivity point bounds are not finite and ordered",
-        ));
-    }
+    let bounds = if flags & 0x20 != 0 {
+        let mut bounds = [0f32; 6];
+        for b in &mut bounds {
+            *b = f32::from_bits(r.i32()? as u32);
+        }
+        if bounds.iter().any(|b| !b.is_finite()) || (0..3).any(|i| bounds[i] > bounds[i + 3]) {
+            return Err(invalid(
+                "Connectivity point bounds are not finite and ordered",
+            ));
+        }
+        Some(bounds)
+    } else {
+        None
+    };
     let mut bits_of = |present: bool| -> Result<[u32; 3], HsfError> {
         if !present {
             return Ok([11; 3]);
@@ -121,6 +134,7 @@ fn table(bytes: &[u8]) -> Result<Table, HsfError> {
     let normal_bits = bits_of(flags & 0x80 != 0)?;
     Ok(Table {
         dummies: out,
+        patches: pairs,
         bounds,
         bits,
         normal_bits,
@@ -330,9 +344,16 @@ fn connectivity(ops: &[u8], budget: &mut Budget) -> Result<Connectivity, HsfErro
     })
 }
 
-/// Drop dummy vertices (hole plugs) and the triangles touching them; renumber
-/// the remaining vertices densely.
-fn remove_dummies(mut conn: Connectivity, dummies: &[i32]) -> Result<Kept, HsfError> {
+/// Drop dummy vertices (hole plugs) and the triangles touching them, replace
+/// patched vertices (a vertex the walk reaches again along another loop) by the
+/// vertex they repeat, and renumber the remaining vertices densely.
+fn remove_dummies(
+    mut conn: Connectivity,
+    dummies: &[i32],
+    patches: &[(i32, i32)],
+    budget: &mut Budget,
+) -> Result<Kept, HsfError> {
+    budget.charge_output(conn.vertices as u64 * 9)?;
     let mut dummy = vec![false; conn.vertices];
     for &d in dummies {
         let d = usize::try_from(d)
@@ -341,20 +362,36 @@ fn remove_dummies(mut conn: Connectivity, dummies: &[i32]) -> Result<Kept, HsfEr
             .ok_or_else(|| invalid("Dummy vertex out of range"))?;
         dummy[d] = true;
     }
-    let mut shift = vec![0i32; conn.vertices];
+    // Final number of each vertex: patched ones take their target's.
+    let mut number = vec![0i32; conn.vertices];
+    let mut patched = vec![false; conn.vertices];
+    for &(p, _) in patches {
+        let p = usize::try_from(p)
+            .ok()
+            .filter(|p| *p < conn.vertices && !dummy[*p] && !patched[*p])
+            .ok_or_else(|| invalid("Patched vertex out of range or repeated"))?;
+        patched[p] = true;
+    }
     let mut removed = 0i32;
     for v in 0..conn.vertices {
-        if dummy[v] {
+        if dummy[v] || patched[v] {
             removed += 1;
         } else {
-            shift[v] = removed;
+            number[v] = v as i32 - removed;
         }
+    }
+    let count = conn.vertices - removed as usize;
+    for &(p, target) in patches {
+        if usize::try_from(target).map_or(true, |t| t >= count) {
+            return Err(invalid("Patched vertex target out of range"));
+        }
+        number[p as usize] = target;
     }
     let faces = conn
         .faces
         .into_iter()
         .filter(|f| f.iter().all(|v| !dummy[*v as usize]))
-        .map(|f| f.map(|v| v - shift[v as usize]))
+        .map(|f| f.map(|v| number[v as usize]))
         .collect();
     let edges = &mut conn.edges;
     let mut i = 0;
@@ -373,11 +410,11 @@ fn remove_dummies(mut conn: Connectivity, dummies: &[i32]) -> Result<Kept, HsfEr
             continue;
         }
         if s >= 0 {
-            edges[i][0] = s - shift[s as usize];
+            edges[i][0] = number[s as usize];
         }
         i += 1;
     }
-    Ok((faces, conn.edges, conn.vertices - removed as usize))
+    Ok((faces, conn.edges, count))
 }
 
 /// Big-endian bit fields in little-endian 32-bit words, escape coded.
@@ -441,11 +478,13 @@ fn prev_edge(i: usize) -> usize {
 /// Quantized points (and normals), in the order a depth-first walk over the
 /// triangles first reaches them: each component's first triangle is stored
 /// absolutely, every later vertex as a residual from the parallelogram
-/// prediction across the edge it is reached through.
+/// prediction across the edge it is reached through. A stream whose points
+/// follow it uncompressed stores the normals alone, in the same order.
 fn points(
     bytes: &[u8],
     edges: &[[i32; 2]],
     count: usize,
+    positions: bool,
     normals: bool,
     budget: &mut Budget,
 ) -> Result<(Quantized, Quantized), HsfError> {
@@ -464,8 +503,14 @@ fn points(
     };
     let (absolute, residual) = (amount()?, amount()?);
     budget.charge_output((absolute + residual) as u64 * 24 + count as u64 * 32)?;
-    let abs_points = bits.triples(absolute, &ABSOLUTE_WIDTHS)?;
-    let res_points = bits.triples(residual, &RESIDUAL_WIDTHS)?;
+    let (abs_points, res_points) = if positions {
+        (
+            bits.triples(absolute, &ABSOLUTE_WIDTHS)?,
+            bits.triples(residual, &RESIDUAL_WIDTHS)?,
+        )
+    } else {
+        (vec![], vec![])
+    };
     let (abs_normals, res_normals) = if normals {
         (
             bits.triples(absolute, &ABSOLUTE_WIDTHS)?,
@@ -474,6 +519,7 @@ fn points(
     } else {
         (vec![], vec![])
     };
+    // Without stored positions only the visiting order matters.
     let mut q: Vec<Option<[i32; 3]>> = vec![None; count];
     let mut qn: Vec<[i32; 3]> = if normals { vec![[0; 3]; count] } else { vec![] };
     let (mut ai, mut ri) = (0usize, 0usize);
@@ -501,10 +547,10 @@ fn points(
         for ee in [e, e1, e2] {
             let v = start(ee)?.expect("checked above");
             if q[v].is_none() {
-                let p = *abs_points
-                    .get(ai)
-                    .ok_or_else(|| invalid("Too few absolute connectivity points"))?;
-                q[v] = Some(p);
+                if ai >= absolute {
+                    return Err(invalid("Too few absolute connectivity points"));
+                }
+                q[v] = Some(if positions { abs_points[ai] } else { [0; 3] });
                 if normals {
                     qn[v] = abs_normals[ai];
                 }
@@ -537,11 +583,16 @@ fn points(
                         b[i].wrapping_sub(c[i]).wrapping_add(a[i])
                     }))
                 };
-            let r = *res_points
-                .get(ri)
-                .ok_or_else(|| invalid("Too few connectivity point residuals"))?;
+            if ri >= residual {
+                return Err(invalid("Too few connectivity point residuals"));
+            }
             let p = predict(&|v| q[v])?;
-            q[v] = Some(std::array::from_fn(|i| p[i].wrapping_sub(r[i])));
+            q[v] = Some(if positions {
+                let r = res_points[ri];
+                std::array::from_fn(|i| p[i].wrapping_sub(r[i]))
+            } else {
+                [0; 3]
+            });
             if normals {
                 let n = predict(&|v| q[v].map(|_| qn[v]))?;
                 let r = res_normals[ri];
@@ -584,6 +635,8 @@ fn dequantize(q: &[[i32; 3]], bounds: [f32; 6], bits: [u32; 3]) -> Vec<[f32; 3]>
         .collect()
 }
 
+/// `vertices` in the result is empty when the stream stores no points
+/// (`points_scheme` 0): they follow the stream uncompressed.
 pub(super) fn decode(
     stream: &[u8],
     layout: &ConnectivityLayout,
@@ -593,22 +646,36 @@ pub(super) fn decode(
     let t = table(&stream[sections.table.clone()])?;
     let ops = &stream[sections.ops.clone()];
     let conn = connectivity(ops, budget)?;
-    let (faces, edges, count) = remove_dummies(conn, &t.dummies)?;
+    let (faces, edges, count) = remove_dummies(conn, &t.dummies, &t.patches, budget)?;
     if count != sections.points_count {
         return Err(invalid(
             "Connectivity vertex count differs from the stream header",
         ));
     }
-    let normals = layout.normals_scheme > 0;
-    let (q, qn) = points(
-        &stream[sections.points.clone()],
-        &edges,
-        count,
-        normals,
-        budget,
-    )?;
+    let positions = layout.points_scheme > 0;
+    // The section is absent when the stream stores neither points nor normals.
+    let normals = layout.normals_scheme > 0 && !sections.points.is_empty();
+    let (q, qn) = if positions || normals {
+        points(
+            &stream[sections.points.clone()],
+            &edges,
+            count,
+            positions,
+            normals,
+            budget,
+        )?
+    } else {
+        (vec![], vec![])
+    };
     budget.charge_output(count as u64 * 24 + faces.len() as u64 * 16)?;
-    let vertices = dequantize(&q, t.bounds, t.bits);
+    let vertices = if positions {
+        let bounds = t.bounds.ok_or_else(|| {
+            unsupported("Connectivity-compressed points without stored bounds are not implemented")
+        })?;
+        dequantize(&q, bounds, t.bits)
+    } else {
+        vec![]
+    };
     let normals = if normals {
         dequantize(&qn, [-1., -1., -1., 1., 1., 1.], t.normal_bits)
     } else {

@@ -8,8 +8,8 @@ pub enum ImageProfile {
     #[default]
     Disabled,
     /// Named RGB, RGBA and JPEG images as observed: the format and its options
-    /// in the published single byte at HSF 7.00 and 16.10 and in a 32-bit word
-    /// at 19.00, 19.10 and 20.90; the pixels as a baseline JPEG or, for RGB and
+    /// in the published single byte at HSF 7.00, 13.05 and 16.10 and in a
+    /// 32-bit word at 19.00, 19.10 and 20.90; the pixels as a baseline JPEG or, for RGB and
     /// RGBA, as uncompressed rows. An RGBA image stored as JPEG adds constant
     /// or RLE alpha.
     U32RgbaJpegV1,
@@ -54,11 +54,11 @@ impl Parser<'_> {
         // The format and its options are the published single byte in the
         // older streams and a 32-bit word in the later ones.
         let wide = match (version.major, version.minor) {
-            (7, 0) | (16, 10) => false,
+            (7, 0) | (13, 5) | (16, 10) => false,
             (19, 0) | (19, 10) | (20, 90) => true,
             _ => {
                 return Err(unsupported(
-                    "The image profile is limited to HSF 7.00, 16.10, 19.00, 19.10 and 20.90",
+                    "The image profile is limited to HSF 7.00, 13.05, 16.10, 19.00, 19.10 and 20.90",
                 ));
             }
         };

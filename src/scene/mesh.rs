@@ -395,7 +395,12 @@ pub(super) fn decode(
             });
             normals = decoded.normals;
         }
-        (decoded.vertices, decoded.face_list)
+        let vertices = if c.points_scheme == 0 {
+            vectors(doc, &s.vertices, r)?
+        } else {
+            decoded.vertices
+        };
+        (vertices, decoded.face_list)
     } else {
         let vertices = match &s.point_quantization {
             Some(q) => dequantized_points(doc, &s.vertices, s.vertex_count, q),

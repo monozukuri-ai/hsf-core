@@ -51,6 +51,17 @@ pub struct DisplayAttributes {
     /// Texture transforms override inherited transforms; they never concatenate.
     pub texture_matrix: Option<Arc<Attribute<Matrix>>>,
     pub colors: Slots<[u8; 3]>,
+    /// Transmission colors of Color records (`"`), slot by slot like `colors`:
+    /// black is opaque, white fully transparent.
+    pub transmissions: Slots<[u8; 3]>,
+    /// Color slots under an attribute lock (Rendering Options): the value in
+    /// effect where the lock is set overrides the settings of the segments
+    /// below, up to a segment that locks the slot again. On a segment's own
+    /// attributes these are the locks it sets; on inherited attributes, the
+    /// locks in effect.
+    pub color_locks: u32,
+    /// As `color_locks`, for `transmissions`.
+    pub transmission_locks: u32,
     pub visibility: Slots<bool>,
     pub marker_size: Option<Arc<Attribute<MarkerSize>>>,
     pub line_weight: Option<Arc<Attribute<MarkerSize>>>,
@@ -60,6 +71,16 @@ impl DisplayAttributes {
     pub(super) fn inherit(&self, parent: &Self) -> Self {
         fn pick<T>(own: &Option<Arc<T>>, parent: &Option<Arc<T>>) -> Option<Arc<T>> {
             own.as_ref().or(parent.as_ref()).cloned()
+        }
+        // A slot locked above and not locked again here keeps the value from
+        // above, set or not.
+        fn locked<T: Clone>(own: &Slots<T>, parent: &Slots<T>, above: u32) -> Slots<T> {
+            if own.mask() & above == 0 {
+                return own.inherit(parent);
+            }
+            let mut own = own.clone();
+            own.assign(above, None);
+            own.inherit(parent)
         }
         Self {
             text_anchor: pick(&self.text_anchor, &parent.text_anchor),
@@ -71,7 +92,18 @@ impl DisplayAttributes {
             edge_weight: pick(&self.edge_weight, &parent.edge_weight),
             line_weight: pick(&self.line_weight, &parent.line_weight),
             marker_size: pick(&self.marker_size, &parent.marker_size),
-            colors: self.colors.inherit(&parent.colors),
+            colors: locked(
+                &self.colors,
+                &parent.colors,
+                parent.color_locks & !self.color_locks,
+            ),
+            transmissions: locked(
+                &self.transmissions,
+                &parent.transmissions,
+                parent.transmission_locks & !self.transmission_locks,
+            ),
+            color_locks: self.color_locks | parent.color_locks,
+            transmission_locks: self.transmission_locks | parent.transmission_locks,
             visibility: self.visibility.inherit(&parent.visibility),
         }
     }

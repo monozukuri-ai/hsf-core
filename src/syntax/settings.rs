@@ -262,7 +262,11 @@ impl Parser<'_> {
         // vertices). Anything with operands (forced lock, contour, isoline,
         // tints, edge join cutoff) has an unverified position: stop.
         const MORE: u32 = 2 | 4 | 0x100 | 0x200;
-        if mask & 0x1c000000 != 0 || high_mask & !HIGH != 0 || more_mask & !MORE != 0 {
+        // LOD options (first-word bit 0x4000000) are framed as the reference
+        // reader of HSF 15.55 does. Later versions may have extended them:
+        // there only the fallback option alone, as eDrawings writes it at
+        // 19.10, is accepted (checked in `lod_options`).
+        if mask & 0x18000000 != 0 || high_mask & !HIGH != 0 || more_mask & !MORE != 0 {
             return Err(unsupported(
                 "hsf.rendering_options_mask",
                 "Rendering Options contains an unsupported nested profile or mask",
@@ -388,9 +392,13 @@ impl Parser<'_> {
         if active & 0x1000000 != 0 {
             self.hidden_line(d, c, &mut fields)?;
         }
-        // NURBS, LOD and tessellation options (unsupported above) come between
-        // the hidden-line options and the transparency field, cut geometry
-        // (unsupported) between it and the depth range.
+        // NURBS options (unsupported above), LOD options and tessellation
+        // options (unsupported) come between the hidden-line options and the
+        // transparency field, cut geometry (unsupported) between it and the
+        // depth range.
+        if active & 0x04000000 != 0 {
+            self.lod_options(d, c, &mut fields)?;
+        }
         if high_active & 0x2002 != 0 {
             self.transparency(d, c, &mut fields)?;
         }
@@ -432,6 +440,74 @@ impl Parser<'_> {
             extended2_value: more_value,
             fields,
         })
+    }
+
+    /// LOD options of Rendering Options: a mask and a value word, then the
+    /// fields they select, in the reference reader's order. Counted arrays
+    /// hold f32 values. Unknown bits stop.
+    fn lod_options(
+        &self,
+        d: usize,
+        c: &mut Cursor<'_>,
+        fields: &mut Vec<OperandField>,
+    ) -> Result<(), HsfError> {
+        let mask = uint_field(d, c, fields, "lod_options_mask", 4)?;
+        let value = uint_field(d, c, fields, "lod_options_value", 4)?;
+        let v = &self.document.header.version;
+        if mask & !0x1fffff != 0 || ((v.major, v.minor) > (15, 55) && mask != 0x20000) {
+            return Err(unsupported(
+                "hsf.rendering_lod_mask",
+                "LOD options are outside the verified profile",
+            ));
+        }
+        let on = mask & value;
+        let counted = |c: &mut Cursor<'_>,
+                       fields: &mut Vec<OperandField>,
+                       name: &'static str|
+         -> Result<(), HsfError> {
+            let at = c.pos;
+            field(d, c, fields, format!("{name}_count"), "u8", 1)?;
+            let count = usize::from(c.data[at]);
+            field(d, c, fields, name, "f32_le", count * 4)
+        };
+        if mask & 0x80000 != 0 {
+            field(d, c, fields, "lod_algorithm", "u8", 1)?;
+        }
+        if on & 0x80 != 0 {
+            field(d, c, fields, "lod_bounding", "f32_le", 24)?;
+        }
+        if on & 0x10000 != 0 {
+            counted(c, fields, "lod_calculation_cutoff")?;
+        }
+        if on & 0x800 != 0 {
+            field(d, c, fields, "lod_clamp", "u8", 1)?;
+        }
+        if on & 0x20000 != 0 {
+            field(d, c, fields, "lod_fallback", "u8", 1)?;
+        }
+        if on & 0x2000 != 0 {
+            field(d, c, fields, "lod_max_degree", "i32_le", 4)?;
+        }
+        if mask & 0x400 != 0 {
+            field(d, c, fields, "lod_min_triangle_count", "i32_le", 4)?;
+        }
+        if mask & 0x1000 != 0 {
+            field(d, c, fields, "lod_levels", "u8", 1)?;
+        }
+        if mask & 0x100 != 0 {
+            counted(c, fields, "lod_ratio")?;
+        }
+        if mask & 0x200 != 0 {
+            counted(c, fields, "lod_threshold")?;
+            let v = &self.document.header.version;
+            if (v.major, v.minor) >= (9, 8) {
+                field(d, c, fields, "lod_threshold_type", "u8", 1)?;
+            }
+        }
+        if on & 0x8000 != 0 {
+            field(d, c, fields, "lod_usefulness_heuristic", "u8", 1)?;
+        }
+        Ok(())
     }
 
     fn hidden_line(

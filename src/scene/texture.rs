@@ -158,6 +158,56 @@ impl TextureBinding {
     }
 }
 
+/// The RGB a diffuse channel written as text gives its geometry, components
+/// from 0 to 1:
+///
+/// - `diffuse color=(r=… g=… b=…)`, with parentheses or backquotes, alone or
+///   followed by further comma-separated settings (a texture, another
+///   channel), which stay unevaluated;
+/// - `r=… g=… b=… "texture"` and `"texture" (r=… g=… b=…)`: the color a channel
+///   states next to one quoted texture name. The texture is not applied; the
+///   stated color is what remains without it.
+///
+/// None for every other spelling.
+pub(super) fn diffuse_color(bytes: &[u8]) -> Option<[u8; 3]> {
+    if bytes.len() > 4096 || !bytes.iter().all(|b| (32..127).contains(b)) {
+        return None;
+    }
+    let mut c = TextCursor { bytes, at: 0 };
+    c.spaces();
+    match *bytes.get(c.at)? {
+        b'"' => {
+            c.quoted()?;
+            c.token(b"(")?;
+            let rgb = c.rgb()?;
+            c.token(b")")?;
+            c.spaces();
+            (c.at == bytes.len()).then_some(rgb)
+        }
+        b'r' | b'R' => {
+            let rgb = c.rgb()?;
+            c.spaces();
+            c.quoted()?;
+            c.spaces();
+            (c.at == bytes.len()).then_some(rgb)
+        }
+        _ => {
+            c.diffuse(b"color")?;
+            c.spaces();
+            let close = match *bytes.get(c.at)? {
+                b'`' => b'`',
+                b'(' => b')',
+                _ => return None,
+            };
+            c.at += 1;
+            let rgb = c.rgb()?;
+            c.token(&[close])?;
+            c.spaces();
+            matches!(bytes.get(c.at), None | Some(b',')).then_some(rgb)
+        }
+    }
+}
+
 struct ParsedRequest {
     name: std::ops::Range<usize>,
     color: Option<([f32; 3], std::ops::Range<usize>)>,
@@ -179,6 +229,45 @@ impl TextCursor<'_> {
             return None;
         }
         self.at = end;
+        Some(())
+    }
+    /// `r=… g=… b=…`, each component a number from 0 to 1.
+    fn rgb(&mut self) -> Option<[u8; 3]> {
+        let mut rgb = [0u8; 3];
+        for (i, channel) in [b"r".as_slice(), b"g", b"b"].into_iter().enumerate() {
+            self.token(channel)?;
+            self.token(b"=")?;
+            self.spaces();
+            let start = self.at;
+            while self
+                .bytes
+                .get(self.at)
+                .is_some_and(|b| b.is_ascii_digit() || b"+-.eE".contains(b))
+            {
+                self.at += 1;
+            }
+            let value = std::str::from_utf8(&self.bytes[start..self.at])
+                .ok()?
+                .parse::<f32>()
+                .ok()?;
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return None;
+            }
+            rgb[i] = (value * 255.0).round() as u8;
+        }
+        Some(rgb)
+    }
+    /// One nonempty name in double quotes.
+    fn quoted(&mut self) -> Option<()> {
+        self.spaces();
+        if self.bytes.get(self.at) != Some(&b'"') {
+            return None;
+        }
+        let length = self.bytes[self.at + 1..].iter().position(|b| *b == b'"')?;
+        if length == 0 {
+            return None;
+        }
+        self.at += length + 2;
         Some(())
     }
     fn diffuse(&mut self, field: &[u8]) -> Option<()> {

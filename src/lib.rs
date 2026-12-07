@@ -9,7 +9,7 @@ pub use syntax::*;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SOURCE_SHA256: &str = env!("HSF_SOURCE_SHA256");
-pub const CONTRACT_VERSION: u32 = 38;
+pub const CONTRACT_VERSION: u32 = 39;
 pub const MAX_HEADER_BYTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,9 +131,21 @@ pub fn read_header(data: &[u8]) -> Result<Header, HsfError> {
             "Expected an ASCII HSF version line terminated by LF within 64 bytes",
         )
     };
+    // A W3D stream (the 3D section of a DWF package) ends the version line
+    // with NUL instead: File Info and the `;W3D V…` comment follow at once.
+    // The flag word holds no LF, so a reader that takes the line up to the
+    // first LF reaches the same record boundary.
     let end = prefix
         .iter()
-        .position(|&b| b == b'\n')
+        .position(|&b| b == b'\n' || b == 0)
+        .filter(|&end| {
+            prefix[end] == b'\n'
+                || (prefix.get(end + 1) == Some(&b'I')
+                    && prefix
+                        .get(end + 2..end + 6)
+                        .is_some_and(|flags| !flags.contains(&b'\n'))
+                    && prefix.get(end + 6..end + 12) == Some(b";W3D V".as_slice()))
+        })
         .ok_or_else(invalid)?;
     let line = std::str::from_utf8(&prefix[..end]).map_err(|_| invalid())?;
     let raw = line.strip_prefix(";; HSF V").ok_or_else(invalid)?;
@@ -274,6 +286,15 @@ pub fn capabilities() -> Capabilities {
             "vertex_color_attribute_framing",
             "face_pattern_framing",
             "ellipse_primitives",
+            "w3d_stream_header",
+            "geometry_attribute_scopes",
+            "connectivity_patched_vertices",
+            "connectivity_uncompressed_points",
+            "nurbs_curve_framing",
+            "distant_light_framing",
+            "w3d_image_framing",
+            "rendering_lod_options_framing",
+            "material_colors",
         ]
         .map(String::from)
         .to_vec(),

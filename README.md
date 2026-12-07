@@ -4,7 +4,7 @@ An independent Rust reader for HSF (HOOPS Stream Format), with bounded syntax
 parsing and generic scene extraction. It preserves source locations, reports
 unsupported data explicitly, and runs without a vendor SDK or runtime.
 
-The crate supports selected **7.00, 8.05, 14.50, 16.10, 17.85, 18.00, 19.00, 19.10, 20.90, 21.00 and 21.15** profiles. It is an alpha
+The crate supports selected **7.00, 8.05, 10.02, 12.00, 12.15, 13.05, 14.50, 16.10, 17.85, 18.00, 19.00, 19.10, 20.90, 21.00 and 21.15** profiles. It is an alpha
 library, not a complete HSF implementation, renderer or CAD document reader.
 Requires **Rust 1.88 or later**.
 
@@ -14,7 +14,7 @@ After the initial alpha is published to crates.io, add:
 
 ```toml
 [dependencies]
-hsf-core = "0.1.2"
+hsf-core = "0.2.0"
 ```
 
 For a local checkout, use `hsf-core = { path = "../hsf-core" }` instead.

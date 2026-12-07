@@ -2,6 +2,7 @@
 //! 11 eDrawings publisher. Streams are built here: opcodes, the auxiliary
 //! table, and escape-coded points in big-endian bit fields of little-endian
 //! words. Bounds 0..65535 at 16 bits make each decoded coordinate its code.
+//! Streams whose points follow uncompressed are in `w3d.rs`.
 use hsf_core::*;
 
 const RESIDUAL: [u32; 9] = [2, 6, 10, 14, 18, 22, 26, 31, 32];
@@ -207,6 +208,32 @@ fn dummy_vertices_and_their_triangles_are_removed() {
     let m = mesh(&shell_record(&stream(&[3, 2], &[3], &abs, &[], 3), "19.10"));
     assert_eq!(points(&m), abs);
     assert_eq!(m.triangles, [[0, 1, 2]]);
+}
+
+#[test]
+fn patched_vertices_share_one_stored_point() {
+    // Two triangles the opcodes build apart (E, E): 0,1,2 and 3,4,5. Vertex 3
+    // repeats vertex 0, so the walk stores five points: three for the first
+    // triangle and the two new ones of the second.
+    let stored = [[1, 2, 3], [40, 2, 3], [1, 50, 3], [70, 2, 3], [1, 90, 3]];
+    let mut s = stream(&[2, 2], &[], &stored, &[], 5);
+    // Rebuild the table with the patch pair (vertex 3, target 0) in front of
+    // the bounds: flags, the pair count, the pair, bounds, widths.
+    let table_at = 24 + 4;
+    let old_table = s[table_at..table_at + 40].to_vec();
+    let mut table = (0x70i32).to_le_bytes().to_vec();
+    table.extend(2i32.to_le_bytes());
+    table.extend(3i32.to_le_bytes());
+    table.extend(0i32.to_le_bytes());
+    table.extend(&old_table[4..]);
+    let stored_bits = s[table_at + 40..].to_vec();
+    s.truncate(table_at);
+    s.extend(&table);
+    s.extend(stored_bits);
+    s[8..12].copy_from_slice(&(table.len() as i32).to_le_bytes());
+    let m = mesh(&shell_record(&s, "19.10"));
+    assert_eq!(points(&m), stored);
+    assert_eq!(m.triangles, [[0, 1, 2], [0, 3, 4]]);
 }
 
 #[test]

@@ -21,11 +21,15 @@ pub const SYNTAX_OPCODES: &[u8] = &[
     b'S', b'%', b'~', b'V', b'&', b'l', b'L', b'C', b'c', b'T', b'x', 0x16, b'h', b'}', b'J', b'f',
     b'+', b'H', b'F', b'"', b'=', 0x0e, b'@', b'*', b'R', b'O', b'n', b'-', 0x0d, 1, b't', b'>',
     b'?', 8, 9, b'M', b'X', b'$', 0x10, b'G', 0x0c, b'i', b'j', b'0', b'm', b'!', b'P', b'E', b'e',
-    7, b'W', b'p',
+    7, b'W', b'p', b':', b'd', b'N', 0xe0,
 ];
 pub const SYNTAX_VERSIONS: &[(u16, u16)] = &[
     (7, 0),
     (8, 5),
+    (10, 2),
+    (12, 0),
+    (12, 15),
+    (13, 5),
     (14, 50),
     (16, 10),
     (17, 85),
@@ -314,7 +318,8 @@ pub struct ShellLayout {
     pub normals: Option<SourceSpan>,
     pub attributes: Vec<ShellAttributeLayout>,
     /// Set for connectivity-compressed Shells (flag 0x40), whose stream holds the
-    /// points and triangles; `vertices` and `faces` are then empty.
+    /// triangles; `faces` is then empty, and `vertices` too unless the points
+    /// follow the stream uncompressed (`points_scheme` 0).
     pub connectivity: Option<ConnectivityLayout>,
 }
 
@@ -354,13 +359,6 @@ pub(crate) fn connectivity_sections(stream: &[u8]) -> Result<ConnectivitySection
             "hsf.shell_connectivity_scheme",
             Status::Unsupported,
             "Only connectivity stream layout 2 with table layout 0 is supported",
-        ));
-    }
-    if stream[2] == 0 {
-        return Err(error(
-            "hsf.shell_connectivity_points",
-            Status::Unsupported,
-            "Connectivity streams without quantized points are not implemented",
         ));
     }
     let word = |at: usize| {
@@ -470,6 +468,7 @@ pub fn parse_precharged_with_user_data(
         vertices: 0,
         image_pixels: 0,
         face_values: 0,
+        geometry_open: false,
         user_data_profile: profile,
     };
     p.add_domain(data, None)?;
@@ -546,6 +545,9 @@ struct Parser<'a> {
     vertices: u64,
     image_pixels: u64,
     face_values: u64,
+    /// A Geometry Attributes record (`:`) opened the attributes of the geometry
+    /// before it; the next zero byte closes them instead of ending the file.
+    geometry_open: bool,
     user_data_profile: Option<&'a dyn UserDataProfile>,
 }
 
@@ -766,6 +768,7 @@ impl Parser<'_> {
                     "Close segment without an open segment",
                 ));
             }
+            let closed_geometry = record.kind == "close_geometry_attributes";
             self.document.records.push(record);
             self.document.domains[d].parsed_bytes = c.pos as u64;
             if op == b'Z' {
@@ -796,7 +799,7 @@ impl Parser<'_> {
                 if !self.domain(child, 0, true)? {
                     return Ok(false);
                 }
-            } else if op == 0 || op == b'z' {
+            } else if (op == 0 && !closed_geometry) || op == b'z' {
                 if c.pos != bytes.len() {
                     return Err(self.fail(
                         d,
@@ -1110,6 +1113,72 @@ impl Parser<'_> {
                 if op == b'+' { r.layout = layout.map(RecordLayout::MarkerSize); "marker_size" }
                 else if op == b'=' { r.layout = layout.map(RecordLayout::LineWeight); "line_weight" }
                 else { r.layout = layout.map(RecordLayout::EdgeWeight); "edge_weight" }
+            }
+            // TKE_Geometry_Attributes: the records up to the next zero byte set
+            // attributes of the geometry before this record, not of the segment.
+            b':' => {
+                if self.geometry_open {
+                    return Err(error("hsf.nested_geometry_attributes", Status::Invalid,
+                        "Geometry attributes are already open"));
+                }
+                self.geometry_open = true;
+                "geometry_attributes"
+            }
+            0 if self.geometry_open => {
+                self.geometry_open = false;
+                "close_geometry_attributes"
+            }
+            // TKE_Distant_Light: the direction, then one options byte from
+            // HSF 11.70.
+            b'd' => {
+                let at = c.pos;
+                r.payload = Some(c.take(d, 12)?);
+                progress::finite(&c.data[at..c.pos], "hsf.nonfinite_light")?;
+                let v = &self.document.header.version;
+                if (v.major, v.minor) >= (11, 70) {
+                    r.value = Some(u32::from(c.u8()?));
+                }
+                "distant_light"
+            }
+            // TKE_NURBS_Curve: an options byte, the degree, the control points,
+            // then the weights (option 1), the knots (2; control points + degree
+            // + 1 of them) and the start (4) and end (8) parameters.
+            b'N' => {
+                let options = c.u8()?;
+                if options & !0x0f != 0 {
+                    return Err(error("hsf.nurbs_curve_options", Status::Unsupported,
+                        "Unknown NURBS curve options"));
+                }
+                let degree = u32::from(c.u8()?);
+                let count = c.nonnegative()?;
+                charge(&mut self.vertices, u64::from(count), self.options.max_vertices, "hsf.limit_vertices")?;
+                let at = c.pos;
+                r.payload = Some(c.array(d, count, 12)?);
+                if options & 1 != 0 {
+                    c.array(d, count, 4)?;
+                }
+                if options & 2 != 0 {
+                    // count <= i32::MAX and degree <= 255, so this cannot overflow.
+                    c.array(d, count + degree + 1, 4)?;
+                }
+                c.take(d, 4 * (options & 0x0c).count_ones() as usize)?;
+                progress::finite(&c.data[at..c.pos], "hsf.nonfinite_nurbs_curve")?;
+                r.value = Some(u32::from(options) | degree << 8);
+                "nurbs_curve"
+            }
+            // W3D image (0xe0, a private opcode of DWF 3D streams): a name, the
+            // width and height and the bits per pixel of an image stored outside
+            // the stream. Textures refer to it by name.
+            0xe0 => {
+                let n = c.u8()?;
+                r.payload = Some(self.payload(d, c, u64::from(n))?);
+                let (width, height) = (c.nonnegative()?, c.nonnegative()?);
+                if u64::from(width) * u64::from(height) > self.options.max_image_pixels {
+                    return Err(error("hsf.limit_image_pixels", Status::LimitExceeded,
+                        "Image pixel limit exceeded"));
+                }
+                r.value = Some(u32::from(c.u8()?));
+                "w3d_image"
             }
             0 if !compressed => "termination",
             b'z' if compressed => "stop_compression",
@@ -1657,8 +1726,9 @@ impl Parser<'_> {
     }
     /// Connectivity-compressed Shell (flag 0x40), as the reference reader frames
     /// it after the LOD: the compression scheme (5, edgebreaker), the stream's
-    /// byte length and the stream, then the optional attributes. Observed only
-    /// with quantized points (flag 1) in the stream.
+    /// byte length and the stream, then the optional attributes. With flag 1
+    /// the stream holds quantized points; without it (W3D streams) the points
+    /// follow the stream as f32 XYZ triples, as many as its header counts.
     fn connected_shell(
         &mut self,
         d: usize,
@@ -1675,18 +1745,18 @@ impl Parser<'_> {
                 "Only edgebreaker (scheme 5) connectivity compression is supported",
             ));
         }
-        if flags & 1 == 0 {
-            return Err(error(
-                "hsf.shell_connectivity_points",
-                Status::Unsupported,
-                "Connectivity-compressed Shells without compressed points are not implemented",
-            ));
-        }
         let length = c.nonnegative()?;
         let at = c.pos;
         let stream = c.array(d, length, 1)?;
         let bytes = &c.data[at..c.pos];
         let sections = connectivity_sections(bytes)?;
+        if (flags & 1 != 0) != (bytes[2] != 0) {
+            return Err(error(
+                "hsf.shell_connectivity_points",
+                Status::Unsupported,
+                "Connectivity stream point scheme disagrees with the Shell's compressed-points flag",
+            ));
+        }
         let vertex_count = u32::try_from(sections.points_count).map_err(|_| {
             error(
                 "hsf.invalid_shell_connectivity",
@@ -1715,6 +1785,12 @@ impl Parser<'_> {
             normals_scheme: bytes[3],
             opcode_count,
         };
+        let empty = span(d, at, 0);
+        let vertices = if flags & 1 == 0 {
+            c.array(d, vertex_count, 12)?
+        } else {
+            empty.clone()
+        };
         let attributes = if flags & 8 != 0 {
             self.shell_attributes(d, c, vertex_count)?
         } else {
@@ -1724,7 +1800,6 @@ impl Parser<'_> {
             .iter()
             .find(|a| a.opcode == 17)
             .map(|a| a.fields[0].source.clone());
-        let empty = span(d, at, 0);
         Ok(ShellLayout {
             null: false,
             flags,
@@ -1732,7 +1807,7 @@ impl Parser<'_> {
             refinement_index,
             lod,
             vertex_count,
-            vertices: empty.clone(),
+            vertices,
             point_quantization: None,
             face_value_count: 0,
             face_bits: 0,
